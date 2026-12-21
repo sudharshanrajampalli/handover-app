@@ -3,10 +3,33 @@ from datetime import date, timedelta
 
 from concurrent.futures import ThreadPoolExecutor
 
-BASE = os.environ["CONF_URL"]
-AUTH = (os.environ["CONF_EMAIL"], os.environ["CONF_TOKEN"])
-SPACE = os.environ["CONF_SPACE"]
-PARENT = os.environ["CONF_PARENT_ID"]
+# ---------- config (Codespaces secrets) ----------
+MODE = os.environ.get("CONF_AUTH_MODE", "cloud").strip().lower()   # "cloud" or "datacenter"
+_need = ["CONF_URL", "CONF_TOKEN", "CONF_SPACE", "CONF_PARENT_ID"] + (["CONF_EMAIL"] if MODE == "cloud" else [])
+_missing = [k for k in _need if not os.environ.get(k, "").strip()]
+if _missing:
+    raise RuntimeError("Missing environment variables: " + ", ".join(_missing) +
+                       ". Set them as Codespaces secrets and restart the Codespace.")
+
+BASE = os.environ["CONF_URL"].strip().rstrip("/")   # Cloud: https://name.atlassian.net/wiki  Data Center: no /wiki
+SPACE = os.environ["CONF_SPACE"].strip()
+PARENT = os.environ["CONF_PARENT_ID"].strip()
+TIMEOUT = 20
+
+
+class _Session(requests.Session):
+    def request(self, *a, **kw):
+        kw.setdefault("timeout", TIMEOUT)
+        return super().request(*a, **kw)
+
+
+# ---------- auth: the only place that differs between Cloud and Data Center ----------
+S = _Session()
+S.headers["Accept"] = "application/json"
+if MODE == "datacenter":
+    S.headers["Authorization"] = "Bearer " + os.environ["CONF_TOKEN"].strip()    # Personal Access Token
+else:
+    S.auth = (os.environ["CONF_EMAIL"].strip(), os.environ["CONF_TOKEN"].strip())  # email + API token
 
 PROP = "handover"
 SHIFTS = ["Morning", "Afternoon", "Night"]
@@ -43,6 +66,13 @@ def _sorted(rows):
     return sorted(rows, key=lambda r: r["priority"])
 
 
+def _state(r):
+    """Resolved in the app wins, then the ServiceNow state, else Open (hand-typed rows)."""
+    if r.get("state") == "resolved":
+        return "Resolved"
+    return r.get("sn_state") or "Open"
+
+
 def _render(data):
     parts = ["<p><em>Managed by the handover app. Please edit through the app, "
              "manual changes here will be overwritten.</em></p>"]
@@ -52,7 +82,7 @@ def _render(data):
         if not rows:
             parts.append("<p>No entries yet.</p>")
             continue
-        parts.append("<table><tbody><tr><th>Priority</th><th>Incident Number</th>"
+        parts.append("<table><tbody><tr><th>Priority</th><th>Incident Number</th><th>State</th>"
                      "<th>Configuration Item</th><th>Current Status</th>"
                      "<th>Next Action</th><th>Assigned To</th></tr>")
         for r in rows:
@@ -61,7 +91,7 @@ def _render(data):
                 status += (f"<br/><strong>RESOLVED.</strong> "
                            f"<strong>Root cause:</strong> {_cell(r['root_cause'])}<br/>"
                            f"<strong>Fix:</strong> {_cell(r['fix'])}")
-            parts.append(f"<tr><td>{_cell(r['priority'])}</td><td>{_cell(r['incident'])}</td>"
+            parts.append(f"<tr><td>{_cell(r['priority'])}</td><td>{_cell(r['incident'])}</td><td>{_cell(_state(r))}</td>"
                          f"<td>{_cell(r.get('ci'))}</td><td>{status}</td>"
                          f"<td>{_cell(r['next_action'])}</td><td>{_cell(r.get('assignee'))}</td></tr>")
         parts.append("</tbody></table>")
@@ -70,10 +100,9 @@ def _render(data):
 
 
 def _find_page(day):
-    r = requests.get(f"{BASE}/rest/api/content",
+    r = S.get(f"{BASE}/rest/api/content",
                      params={"spaceKey": SPACE, "title": _title(day),
-                             "type": "page", "expand": "version"},
-                     auth=AUTH)
+                             "type": "page", "expand": "version"})
     r.raise_for_status()
     res = r.json()["results"]
     return res[0] if res else None
@@ -87,14 +116,14 @@ def _create_page(day):
         "ancestors": [{"id": PARENT}],
         "body": {"storage": {"value": _render(_empty(day)), "representation": "storage"}},
     }
-    r = requests.post(f"{BASE}/rest/api/content", json=payload, auth=AUTH)
+    r = S.post(f"{BASE}/rest/api/content", json=payload)
     r.raise_for_status()
     return r.json()
 
 
 def _get_data(page_id):
     """Returns (data, property_version). (None, 0) if the page has no data yet."""
-    r = requests.get(f"{BASE}/rest/api/content/{page_id}/property/{PROP}", auth=AUTH)
+    r = S.get(f"{BASE}/rest/api/content/{page_id}/property/{PROP}")
     if r.status_code == 404:
         return None, 0
     r.raise_for_status()
@@ -104,12 +133,12 @@ def _get_data(page_id):
 
 def _write(page_id, title, page_version, data, prop_version):
     if prop_version == 0:
-        r = requests.post(f"{BASE}/rest/api/content/{page_id}/property",
-                          json={"key": PROP, "value": data}, auth=AUTH)
+        r = S.post(f"{BASE}/rest/api/content/{page_id}/property",
+                          json={"key": PROP, "value": data})
     else:
-        r = requests.put(f"{BASE}/rest/api/content/{page_id}/property/{PROP}",
+        r = S.put(f"{BASE}/rest/api/content/{page_id}/property/{PROP}",
                          json={"key": PROP, "value": data,
-                               "version": {"number": prop_version + 1}}, auth=AUTH)
+                               "version": {"number": prop_version + 1}})
     if r.status_code == 409:
         raise Conflict()
     r.raise_for_status()
@@ -121,7 +150,7 @@ def _write(page_id, title, page_version, data, prop_version):
         "version": {"number": page_version + 1},
         "body": {"storage": {"value": _render(data), "representation": "storage"}},
     }
-    r = requests.put(f"{BASE}/rest/api/content/{page_id}", json=body, auth=AUTH)
+    r = S.put(f"{BASE}/rest/api/content/{page_id}", json=body)
     if r.status_code == 409:
         raise Conflict()
     r.raise_for_status()
@@ -130,7 +159,7 @@ def _write(page_id, title, page_version, data, prop_version):
 def _add_labels(page_id, rows):
     names = {"handover-day"} | {_label(r["incident"]) for r in rows}
     labels = [{"prefix": "global", "name": n} for n in names if n]
-    requests.post(f"{BASE}/rest/api/content/{page_id}/label", json=labels, auth=AUTH)
+    S.post(f"{BASE}/rest/api/content/{page_id}/label", json=labels)
 
 
 
@@ -168,20 +197,38 @@ def get_shift(day, shift):
     return {"rows": _sorted(_carry_over(day, shift)), "carried": True}
 
 
-def save_shift(day, shift, rows):
+def page_url(page):
+    return BASE + page.get("_links", {}).get("webui", "")
+
+
+def update_shift(day, shift, change):
+    """Read the shift, apply change(current_rows, carried) -> new_rows, write it back.
+    The read and write happen inside one retry loop, so a save from the app between
+    our read and our write is never lost: we re-read and re-apply on a conflict.
+    current_rows is the saved shift, or the carry-over from the previous shift if it
+    was never saved. Returns (new_rows, page_url)."""
     for _ in range(3):   # retry on version conflicts
         page = _find_page(day) or _create_page(day)
         data, prop_version = _get_data(page["id"])
         if data is None:
             data = _empty(day)
-        data["shifts"][shift] = _sorted(rows)
+        current = data["shifts"].get(shift)
+        carried = current is None
+        if carried:
+            current = _carry_over(day, shift)
+        rows = _sorted(change([dict(r) for r in current], carried))
+        data["shifts"][shift] = rows
         try:
             _write(page["id"], page["title"], page["version"]["number"], data, prop_version)
         except Conflict:
             continue
         _add_labels(page["id"], rows)
-        return
+        return rows, page_url(page)
     raise Conflict()
+
+
+def save_shift(day, shift, rows):
+    return update_shift(day, shift, lambda _cur, _carried: rows)
 
 
 
@@ -194,9 +241,8 @@ def search_handovers(q=None, label=None, limit=10):
         clauses.append(f'text ~ "{safe}"')
     cql = " and ".join(clauses) + " order by created desc"
 
-    r = requests.get(f"{BASE}/rest/api/content/search",
-                     params={"cql": cql, "limit": limit, "expand": "body.storage"},
-                     auth=AUTH)
+    r = S.get(f"{BASE}/rest/api/content/search",
+                     params={"cql": cql, "limit": limit, "expand": "body.storage"})
     r.raise_for_status()
     return [
         {"id": p["id"], "title": p["title"],
@@ -207,8 +253,8 @@ def search_handovers(q=None, label=None, limit=10):
 
 
 def get_handover(page_id):
-    r = requests.get(f"{BASE}/rest/api/content/{page_id}",
-                     params={"expand": "body.storage,metadata.labels"}, auth=AUTH)
+    r = S.get(f"{BASE}/rest/api/content/{page_id}",
+                     params={"expand": "body.storage,metadata.labels"})
     r.raise_for_status()
     return r.json()
 
@@ -229,8 +275,8 @@ def search_incidents(term, max_pages=60):
         clauses.append(f'text ~ "{longest}*"')
     cql = " and ".join(clauses) + " order by created desc"
 
-    r = requests.get(f"{BASE}/rest/api/content/search",
-                     params={"cql": cql, "limit": max_pages}, auth=AUTH)
+    r = S.get(f"{BASE}/rest/api/content/search",
+                     params={"cql": cql, "limit": max_pages})
     r.raise_for_status()
     pages = r.json()["results"]
 

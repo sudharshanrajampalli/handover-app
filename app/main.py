@@ -1,18 +1,19 @@
+import os
 import re
+import secrets
 from datetime import date
 from pathlib import Path
-from app.servicenow import pull_incidents
 from typing import Literal
-from app.confluence import (SHIFTS, Conflict, get_shift, save_shift,
-                            search_handovers, search_incidents, get_handover)
 
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, field_validator, model_validator
 
 from app.confluence import (SHIFTS, Conflict, get_shift, save_shift,
-                            search_handovers, get_handover)
+                            search_handovers, search_incidents, get_handover)
+from app.servicenow import ServiceNowError, pull_incidents
+from app.sync import run_sync
 
 app = FastAPI(title="Handover App")
 STATIC = Path(__file__).parent / "static"
@@ -25,6 +26,7 @@ class Row(BaseModel):
     status: str
     next_action: str = ""
     assignee: str = ""
+    sn_state: str = ""          # state in ServiceNow (New, In Progress, On Hold...), set by sync
     state: Literal["open", "resolved"] = "open"
     root_cause: str = ""
     fix: str = ""
@@ -71,6 +73,38 @@ def _shift(s):
     return s
 
 
+def _sn_errors(fn, *a, **kw):
+    """Turn ServiceNow / Confluence failures into clear HTTP errors."""
+    try:
+        return fn(*a, **kw)
+    except ServiceNowError as e:
+        raise HTTPException(503, str(e))
+    except Conflict:
+        raise HTTPException(409, "Someone else saved at the same time, try again")
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except requests.HTTPError as e:
+        resp = e.response
+        code = resp.status_code if resp is not None else "?"
+        who = "ServiceNow" if resp is not None and "/api/now/" in resp.url else "Confluence"
+        if code in (401, 403):
+            raise HTTPException(502, f"{who} rejected the login or permissions ({code}). Check the credentials.")
+        raise HTTPException(502, f"{who} returned {code}")
+    except requests.RequestException as e:
+        url = getattr(e.request, "url", "") or ""
+        who = "ServiceNow" if "/api/now/" in url else "Confluence"
+        raise HTTPException(502, f"Could not reach {who}")
+
+
+def require_api_key(x_api_key: str = Header("", alias="X-API-Key")):
+    """/sync writes to Confluence, so it needs the SYNC_API_KEY secret in an X-API-Key header."""
+    expected = os.environ.get("SYNC_API_KEY", "")
+    if not expected:
+        raise HTTPException(503, "SYNC_API_KEY is not set on the server, so saving sync is disabled")
+    if not secrets.compare_digest(x_api_key.encode(), expected.encode()):
+        raise HTTPException(401, "Missing or wrong X-API-Key")
+
+
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(STATIC / "index.html")
@@ -78,50 +112,52 @@ def index():
 
 @app.get("/shift/{day}/{shift}")
 def read_shift(day: str, shift: str):
-    try:
-        return get_shift(_day(day), _shift(shift))
-    except requests.HTTPError:
-        raise HTTPException(502, "Confluence error")
+    return _sn_errors(get_shift, _day(day), _shift(shift))
+
 
 @app.get("/pull")
 def pull():
-    try:
-        return pull_incidents()
-    except RuntimeError as e:
-        raise HTTPException(503, str(e))
-    except requests.HTTPError as e:
-        code = e.response.status_code if e.response is not None else "?"
-        raise HTTPException(502, f"ServiceNow returned {code}")
-    except requests.RequestException:
-        raise HTTPException(502, "Could not reach ServiceNow")
+    """Active ServiceNow incidents only (kept for compatibility; the UI now uses /sync?dry_run=true)."""
+    return _sn_errors(pull_incidents)
+
+
+@app.post("/sync/{day}/{shift}/preview")
+def sync_preview(day: str, shift: str, rows: list[dict] | None = Body(None, embed=True)):
+    """Dry run: pull ServiceNow and merge, nothing is saved.
+    Send {"rows": [...]} to merge into the rows being edited in the browser;
+    without a body it merges into what is saved in Confluence."""
+    return _sn_errors(run_sync, _day(day), _shift(shift), dry_run=True, base_rows=rows)
+
+
+@app.post("/sync/{day}/{shift}", dependencies=[Depends(require_api_key)])
+def sync(day: str, shift: str, dry_run: bool = False):
+    """Pull the shift's incidents from ServiceNow and save them to the day's Confluence page."""
+    return _sn_errors(run_sync, _day(day), _shift(shift), dry_run=dry_run)
+
 
 @app.put("/shift/{day}/{shift}")
 def write_shift(day: str, shift: str, body: ShiftIn):
-    try:
-        save_shift(_day(day), _shift(shift), [r.model_dump() for r in body.rows])
-    except Conflict:
-        raise HTTPException(409, "Someone else saved at the same time, reload and try again")
-    except requests.HTTPError:
-        raise HTTPException(502, "Confluence error")
+    _sn_errors(save_shift, _day(day), _shift(shift), [r.model_dump() for r in body.rows])
     return {"ok": True}
 
 
 @app.get("/handover")
 def search(q: str | None = None, label: str | None = None):
-    return search_handovers(q=q, label=label)
+    return _sn_errors(search_handovers, q=q, label=label)
 
 
 @app.get("/handover/{page_id}")
 def read(page_id: str):
-    return get_handover(page_id)
+    if not re.fullmatch(r"\d{1,20}", page_id):
+        raise HTTPException(422, "Bad page id")
+    return _sn_errors(get_handover, page_id)
+
 
 @app.get("/search")
 def search_incident_rows(q: str):
-    try:
-        return search_incidents(q)
-    except requests.HTTPError:
-        raise HTTPException(502, "Confluence error")
+    return _sn_errors(search_incidents, q)
 
-@app.get("/tesing")
-def hello_func():
-    return "Hello Man Its Working"
+
+@app.get("/health")
+def health():
+    return {"ok": True}

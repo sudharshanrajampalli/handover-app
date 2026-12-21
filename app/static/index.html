@@ -53,6 +53,7 @@
     .tag { border-radius: 3px; padding: 1px 7px; font-size: 12px; font-weight: 600; }
     .tag.ok { background: #abf5d1; color: #006644; }
     .tag.open { background: #deebff; color: #0747a6; }
+    .sn-state { margin-top: 4px; }
     .line { margin: 3px 0; }
     .line b { color: var(--muted); font-weight: 600; }
     .result a { color: var(--blue); text-decoration: none; }
@@ -199,7 +200,13 @@ async function pull() {
   setMsg("Pulling from ServiceNow...");
   let r, data;
   try {
-    r = await fetch("/pull");
+    // Merge happens on the server (same rules as the automated /sync), against the rows on screen,
+    // so unsaved edits are kept. Nothing is saved until you click Save.
+    r = await fetch(`/sync/${$("day").value}/${$("shift").value}/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rows }),
+    });
     data = await r.json();
   } catch (e) {
     setMsg("Pull failed. Is the server running?", "err");
@@ -207,21 +214,16 @@ async function pull() {
   }
   if (!r.ok) { setMsg(data.detail || "Pull failed (" + r.status + ")", "err"); return; }
 
-  let added = 0, updated = 0;
-  for (const t of data) {
-    const existing = rows.find(x => x.incident.trim().toUpperCase() === t.incident);
-    if (existing) {
-      let changed = false;
-      if (t.priority && existing.priority !== t.priority) { existing.priority = t.priority; changed = true; }
-      if (t.assignee && existing.assignee !== t.assignee) { existing.assignee = t.assignee; changed = true; }
-      if (changed) updated++;
-    } else {
-      rows.push(t);
-      added++;
-    }
+  const added = data.added.length, updated = data.updated.length;
+  const resolved = data.resolved.length, flagged = data.flagged.length;
+  if (added || updated || resolved || flagged) {
+    rows.splice(0, rows.length, ...data.rows);
+    markDirty();
+    render();
   }
-  if (added || updated) { markDirty(); render(); }
-  setMsg(`Pulled ${data.length} active tickets: ${added} new, ${updated} updated. Add the next actions, then Save.`, "ok");
+  let msg = `Pulled ${data.pulled} tickets: ${added} new, ${updated} updated, ${resolved} resolved.`;
+  if (flagged) msg += ` ${flagged} resolved in ServiceNow without root cause/fix (flagged).`;
+  setMsg(msg + " Add the next actions, then Save.", "ok");
 }
 
 function render() {
@@ -270,7 +272,10 @@ function render() {
     actions.append(el("button", {textContent: "Delete",
       onclick: () => { rows.splice(i, 1); markDirty(); render(); }}));
 
-    tr.append(el("td", {}, pri), el("td", {}, inc), el("td", {}, ci),
+    const stateTag = el("span", {className: "tag " + (resolved ? "ok" : "open"),
+                                 textContent: resolved ? "Resolved" : (r.sn_state || "Open"),
+                                 title: "State in ServiceNow"});
+    tr.append(el("td", {}, pri), el("td", {}, inc, el("div", {className: "sn-state"}, stateTag)), el("td", {}, ci),
               el("td", {}, st), el("td", {}, na), el("td", {}, asg), actions);
     tb.append(tr);
 
